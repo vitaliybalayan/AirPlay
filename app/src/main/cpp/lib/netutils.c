@@ -17,6 +17,8 @@
 #include <assert.h>
 
 #include "compat.h"
+#include <netinet/tcp.h>
+#include <sys/time.h>
 
 int
 netutils_init()
@@ -79,6 +81,29 @@ netutils_get_address(void *sockaddr, int *length)
 
 	*length = 0;
 	return NULL;
+}
+
+int
+netutils_set_recv_timeout(int fd, int timeout_ms)
+{
+	struct timeval tv;
+
+	tv.tv_sec = timeout_ms / 1000;
+	tv.tv_usec = (timeout_ms % 1000) * 1000;
+	return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+/* A sender that leaves Wi-Fi never closes its TCP connections. Probe idle ones so
+ * a vanished peer surfaces as a socket error after about 15 seconds. */
+void
+netutils_enable_keepalive(int fd)
+{
+	int on = 1, idle = 6, interval = 3, count = 3;
+
+	setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
 }
 
 int

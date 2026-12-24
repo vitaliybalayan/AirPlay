@@ -4,14 +4,18 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.SurfaceTexture;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.TextureView;
+import android.view.View;
 
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
@@ -60,6 +64,10 @@ public class RaopServer implements SurfaceHolder.Callback {
     private final Context mAppContext;
     private SurfaceView mSurfaceView;
     private SurfaceHolder mSurfaceHolder;
+    // Mirroring is composited by the GPU: Xiaomi TVs were reported to show a correctly
+    // shaped but zoomed-in picture, which points at their hardware video plane. Direct playback keeps the SurfaceView (4K/HDR).
+    private TextureView mMirrorView;
+    private volatile Surface mMirrorSurface;
     // Video that arrives before a screen is attached (the UI is still launching), replayed on attach.
     private static final int MAX_PENDING_VIDEO_BYTES = 32 * 1024 * 1024;
     private final ArrayList<NALPacket> mPendingVideo = new ArrayList<>();
@@ -256,8 +264,8 @@ public class RaopServer implements SurfaceHolder.Callback {
         }
     }
 
-    /** Called by the UI when its SurfaceView exists; the server outlives any single Activity. */
-    public void attachSurfaceView(final SurfaceView view) {
+    /** Called by the UI when its video views exist; the server outlives any single Activity. */
+    public void attachVideoOutput(final SurfaceView view, final TextureView mirrorView) {
         mMainHandler.post(new Runnable() {
             @Override
             public void run() {
@@ -267,8 +275,17 @@ public class RaopServer implements SurfaceHolder.Callback {
                 if (mSurfaceView != null) {
                     mSurfaceView.getHolder().removeCallback(RaopServer.this);
                 }
-                Log.i(TAG, "attachSurfaceView");
+                Log.i(TAG, "attachVideoOutput");
                 mSurfaceView = view;
+                if (mMirrorView != null) {
+                    mMirrorView.setSurfaceTextureListener(null);
+                    releaseMirrorSurface();
+                }
+                mMirrorView = mirrorView;
+                mirrorView.setSurfaceTextureListener(mMirrorTextureListener);
+                if (mirrorView.isAvailable()) {
+                    onMirrorSurfaceAvailable(mirrorView.getSurfaceTexture());
+                }
                 SurfaceHolder holder = view.getHolder();
                 holder.addCallback(RaopServer.this);
                 if (holder.getSurface() != null && holder.getSurface().isValid()) {
@@ -278,21 +295,63 @@ public class RaopServer implements SurfaceHolder.Callback {
         });
     }
 
-    public void detachSurfaceView(final SurfaceView view) {
+    public void detachVideoOutput(final SurfaceView view) {
         mMainHandler.post(new Runnable() {
             @Override
             public void run() {
                 if (mSurfaceView != view) {
                     return;
                 }
-                Log.i(TAG, "detachSurfaceView");
+                Log.i(TAG, "detachVideoOutput");
                 view.getHolder().removeCallback(RaopServer.this);
                 mSurfaceView = null;
                 mSurfaceHolder = null;
                 stopDirectPlayer("surface-detached");
-                resetVideoOutput("surface-destroyed");
+                mMirrorView.setSurfaceTextureListener(null);
+                mMirrorView = null;
+                releaseMirrorSurface();
             }
         });
+    }
+
+    private final TextureView.SurfaceTextureListener mMirrorTextureListener = new TextureView.SurfaceTextureListener() {
+        @Override
+        public void onSurfaceTextureAvailable(SurfaceTexture texture, int width, int height) {
+            onMirrorSurfaceAvailable(texture);
+        }
+
+        @Override
+        public void onSurfaceTextureSizeChanged(SurfaceTexture texture, int width, int height) {
+        }
+
+        @Override
+        public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
+            releaseMirrorSurface();
+            return true;
+        }
+
+        @Override
+        public void onSurfaceTextureUpdated(SurfaceTexture texture) {
+        }
+    };
+
+    private void onMirrorSurfaceAvailable(SurfaceTexture texture) {
+        Log.i(TAG, "onMirrorSurfaceAvailable");
+        mMirrorSurface = new Surface(texture);
+        if (mVideoStreamActive && !mDirectActive) {
+            synchronized (mVideoLock) {
+                ensureVideoPlayerLocked();
+            }
+        }
+    }
+
+    private void releaseMirrorSurface() {
+        Surface surface = mMirrorSurface;
+        mMirrorSurface = null;
+        resetVideoOutput("surface-destroyed");
+        if (surface != null) {
+            surface.release();
+        }
     }
 
     private void onSurfaceAvailable(SurfaceHolder holder) {
@@ -301,12 +360,6 @@ public class RaopServer implements SurfaceHolder.Callback {
             String url = mPendingDirectUrl;
             mPendingDirectUrl = null;
             startDirectPlayer(url, mPendingDirectStartSeconds, mPendingDirectStartFraction);
-            return;
-        }
-        if (mVideoStreamActive && !mDirectActive) {
-            synchronized (mVideoLock) {
-                ensureVideoPlayerLocked();
-            }
         }
     }
 
@@ -546,12 +599,8 @@ public class RaopServer implements SurfaceHolder.Callback {
         if (mLogListener != null) {
             mLogListener.onLog("[Video] Native stream stopped: " + reason);
         }
-        mMainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                resetVideoOutput(reason != null ? reason : "native-video-stop");
-            }
-        });
+        // Runs before native code can start the next stream, so its first packets are never discarded.
+        resetVideoOutput(reason != null ? reason : "native-video-stop");
     }
 
     public void onDirectPlay(final String url, final double startSeconds, final double startFraction) {
@@ -638,7 +687,6 @@ public class RaopServer implements SurfaceHolder.Callback {
         Log.i(TAG, "surfaceDestroyed");
         mSurfaceHolder = null;
         stopDirectPlayer("surface-destroyed");
-        resetVideoOutput("surface-destroyed");
     }
 
     public void startServer(String deviceName, String deviceId) {
@@ -681,13 +729,14 @@ public class RaopServer implements SurfaceHolder.Callback {
         if (mVideoPlayer != null) {
             return mVideoPlayer;
         }
-        SurfaceHolder holder = currentHolder();
-        if (holder == null || holder.getSurface() == null || !holder.getSurface().isValid()) {
+        Surface surface = mMirrorSurface;
+        if (surface == null || !surface.isValid()) {
             return null;
         }
 
         Log.i(TAG, "ensureVideoPlayer: creating VideoPlayer");
-        mVideoPlayer = new VideoPlayer(holder.getSurface(), new VideoPlayer.LogListener() {
+        final VideoPlayer[] self = new VideoPlayer[1];
+        self[0] = new VideoPlayer(surface, new VideoPlayer.LogListener() {
             @Override
             public void onLog(String message) {
                 if (mLogListener != null) {
@@ -697,9 +746,15 @@ public class RaopServer implements SurfaceHolder.Callback {
         }, new VideoPlayer.VideoSizeListener() {
             @Override
             public void onVideoSizeChanged(int width, int height) {
-                dispatchVideoSize(width, height);
+                synchronized (mVideoLock) {
+                    // A decoder that is slow to stop must not bring an ended stream back on screen.
+                    if (mVideoPlayer == self[0]) {
+                        dispatchVideoSize(width, height);
+                    }
+                }
             }
         });
+        mVideoPlayer = self[0];
         mVideoPlayer.start();
         if (!mPendingVideo.isEmpty()) {
             // Frames received while the UI was launching, starting with their codec config.
@@ -784,6 +839,7 @@ public class RaopServer implements SurfaceHolder.Callback {
                     .setBandwidthMeter(bandwidthMeter)
                     .build();
             mDirectPlayer = player;
+            mMirrorView.setVisibility(View.INVISIBLE);
             player.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
                     .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -913,6 +969,9 @@ public class RaopServer implements SurfaceHolder.Callback {
             player.release();
         } catch (Exception e) {
             Log.w(TAG, "Direct player release failed", e);
+        }
+        if (mMirrorView != null) {
+            mMirrorView.setVisibility(View.VISIBLE);
         }
         dispatchVideoSize(0, 0);
     }

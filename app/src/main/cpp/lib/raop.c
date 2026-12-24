@@ -49,6 +49,9 @@ struct raop_s {
 
 	/* Last volume requested by the sender, in AirPlay dB (-144 mute, -30..0) */
 	float volume;
+
+	/* Connection that owns the screen; only used on the HTTP thread */
+	struct raop_conn_s *mirror_conn;
 };
 
 struct raop_conn_s {
@@ -67,6 +70,7 @@ struct raop_conn_s {
 	int feedback_count;
 	int request_count;
 	int saw_teardown;
+	int audio_active;
 	int reverse_channel;
 	char apple_session_id[128];
 	char role[32];
@@ -273,19 +277,6 @@ conn_log_teardown_targets(raop_conn_t *conn, int parsed, int stop_audio, int sto
 	           parsed ? "yes" : "no",
 	           stop_audio ? "stop" : "keep",
 	           stop_mirror ? "stop" : "keep");
-}
-
-static void
-conn_notify_video_stopped(raop_conn_t *conn, const char *reason)
-{
-	if (!conn || !conn->raop || !conn->raop->callbacks.video_stop) {
-		return;
-	}
-	logger_log(conn->raop->logger, LOGGER_INFO,
-	           "[RTSP#%d] Notify video stop reason=%s",
-	           conn->id,
-	           reason ? reason : "-");
-	conn->raop->callbacks.video_stop(conn->raop->callbacks.cls, reason ? reason : "native-video-stop");
 }
 
 static void *
@@ -556,6 +547,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response)
 		if (stop_audio && conn->raop_rtp) {
 			/* Stop active audio transport but keep session keys/state for reuse on the same RTSP connection */
 			raop_rtp_stop(conn->raop_rtp);
+			conn->audio_active = 0;
 			if (conn->raop->callbacks.audio_session) {
 				conn->raop->callbacks.audio_session(conn->raop->callbacks.cls, 0, 0);
 			}
@@ -565,7 +557,6 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response)
 			/* Stop active mirror transport but keep session keys/state for reuse on the same RTSP connection */
 			raop_rtp_mirror_stop(conn->raop_rtp_mirror);
 			logger_log(conn->raop->logger, LOGGER_INFO, "[RTSP#%d] Mirror RTP stopped", conn->id);
-			conn_notify_video_stopped(conn, "teardown-mirror");
 		}
 		handled = 1;
 	} else {
@@ -634,14 +625,14 @@ conn_destroy(void *ptr)
 	if (conn->raop_rtp) {
 		/* This is done in case TEARDOWN was not called */
 		raop_rtp_destroy(conn->raop_rtp);
-		if (!conn->saw_teardown && conn->raop->callbacks.audio_session) {
+		if (conn->audio_active && conn->raop->callbacks.audio_session) {
 			conn->raop->callbacks.audio_session(conn->raop->callbacks.cls, 0, 0);
 		}
 	}
     if (conn->raop_rtp_mirror) {
         /* This is done in case TEARDOWN was not called */
-		if (!conn->saw_teardown) {
-			conn_notify_video_stopped(conn, "session-closed");
+		if (conn->raop->mirror_conn == conn) {
+			conn->raop->mirror_conn = NULL;
 		}
         raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
     }

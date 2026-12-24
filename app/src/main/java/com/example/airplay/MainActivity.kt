@@ -6,9 +6,11 @@ import android.os.SystemClock
 import android.content.Intent
 import android.os.Bundle
 import android.util.Log
+import android.view.Gravity
 import android.view.SurfaceView
-import android.view.ViewGroup
+import android.view.TextureView
 import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedContent
@@ -77,7 +79,7 @@ class MainActivity : ComponentActivity() {
     private val overlayGrantedState = androidx.compose.runtime.mutableStateOf(true)
     private val showSplashState = androidx.compose.runtime.mutableStateOf(false)
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private var surfaceView: SurfaceView? = null
+    private var videoOutput: VideoOutputView? = null
     private var autoLaunched = false
     private val autoClose = Runnable {
         if (autoLaunched && !isVideoPlayingState.value && nowPlayingState.value == null) {
@@ -117,8 +119,8 @@ class MainActivity : ComponentActivity() {
                         showSplash = showSplashState.value,
                         onSplashFinished = { showSplashState.value = false }
                     ) { view ->
-                        surfaceView = view
-                        server.attachSurfaceView(view)
+                        videoOutput = view
+                        server.attachVideoOutput(view.surfaceView, view.mirrorView)
                     }
                 }
             }
@@ -145,7 +147,7 @@ class MainActivity : ComponentActivity() {
         // Catch up on whatever started while this screen was not around.
         applyVideoSize(server.videoWidth, server.videoHeight)
         applyNowPlaying(toUi(server.nowPlaying, nowPlayingState.value))
-        surfaceView?.let { server.attachSurfaceView(it) }
+        videoOutput?.let { server.attachVideoOutput(it.surfaceView, it.mirrorView) }
     }
 
     override fun onResume() {
@@ -163,7 +165,7 @@ class MainActivity : ComponentActivity() {
         AirPlayRuntime.currentServer()?.let { server ->
             server.setVideoSizeListener(null)
             server.setNowPlayingListener(null)
-            surfaceView?.let { server.detachSurfaceView(it) }
+            videoOutput?.let { server.detachVideoOutput(it.surfaceView) }
         }
         mainHandler.removeCallbacks(autoClose)
         super.onStop()
@@ -265,7 +267,7 @@ fun AirPlayScreen(
     onEnableAutostart: () -> Unit,
     showSplash: Boolean,
     onSplashFinished: () -> Unit,
-    onSurfaceReady: (SurfaceView) -> Unit
+    onSurfaceReady: (VideoOutputView) -> Unit
 ) {
     val isRussian = Locale.getDefault().language == "ru"
 
@@ -279,15 +281,17 @@ fun AirPlayScreen(
                 .fillMaxSize()
                 .align(Alignment.Center),
             factory = { context ->
-                AspectRatioSurfaceView(context).apply {
-                    setZOrderMediaOverlay(false)
-                    onSurfaceReady(this)
-                }
+                VideoOutputView(context).also(onSurfaceReady)
             },
             update = { view ->
                 view.setVideoSize(videoWidth, videoHeight)
             }
         )
+
+        if (!isVideoPlaying) {
+            // The video views keep their last frame; never let it show through the other screens.
+            Box(modifier = Modifier.fillMaxSize().background(Color(0xFF06080B)))
+        }
 
         var showHowTo by remember { mutableStateOf(false) }
         LaunchedEffect(isVideoPlaying, nowPlaying == null) {
@@ -672,24 +676,24 @@ private fun formatTime(seconds: Double): String {
 
 
 
-class AspectRatioSurfaceView(context: Context) : SurfaceView(context) {
-    private var videoWidth: Int = 0
-    private var videoHeight: Int = 0
+/** Holds both video outputs, letterboxed to the current video's aspect ratio. */
+class VideoOutputView(context: Context) : FrameLayout(context) {
+    /** Direct (URL) playback: hardware video plane. */
+    val surfaceView = SurfaceView(context)
+    /** Screen mirroring: composited by the GPU, on top of [surfaceView]. */
+    val mirrorView = TextureView(context).apply { isOpaque = false }
+
+    private var videoWidth = 0
+    private var videoHeight = 0
 
     init {
-        layoutParams = ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        )
+        for (view in listOf(surfaceView, mirrorView)) {
+            addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
+        }
     }
 
     fun setVideoSize(width: Int, height: Int) {
-        if (width <= 0 || height <= 0) {
-            return
-        }
-        if (videoWidth == width && videoHeight == height) {
-            return
-        }
+        if (width <= 0 || height <= 0 || (videoWidth == width && videoHeight == height)) return
         videoWidth = width
         videoHeight = height
         requestLayout()
@@ -698,24 +702,19 @@ class AspectRatioSurfaceView(context: Context) : SurfaceView(context) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val parentWidth = MeasureSpec.getSize(widthMeasureSpec)
         val parentHeight = MeasureSpec.getSize(heightMeasureSpec)
-        if (videoWidth <= 0 || videoHeight <= 0 || parentWidth == 0 || parentHeight == 0) {
-            setMeasuredDimension(parentWidth, parentHeight)
-            return
+        var width = parentWidth
+        var height = parentHeight
+        if (videoWidth > 0 && videoHeight > 0) {
+            if (videoWidth.toLong() * parentHeight > videoHeight.toLong() * parentWidth) {
+                height = (parentWidth.toLong() * videoHeight / videoWidth).toInt()
+            } else {
+                width = (parentHeight.toLong() * videoWidth / videoHeight).toInt()
+            }
         }
-
-        val videoAspect = videoWidth.toFloat() / videoHeight.toFloat()
-        val parentAspect = parentWidth.toFloat() / parentHeight.toFloat()
-        val measuredWidth: Int
-        val measuredHeight: Int
-
-        if (videoAspect > parentAspect) {
-            measuredWidth = parentWidth
-            measuredHeight = (parentWidth / videoAspect).toInt()
-        } else {
-            measuredHeight = parentHeight
-            measuredWidth = (parentHeight * videoAspect).toInt()
-        }
-
-        setMeasuredDimension(measuredWidth, measuredHeight)
+        val childWidth = MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY)
+        val childHeight = MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
+        surfaceView.measure(childWidth, childHeight)
+        mirrorView.measure(childWidth, childHeight)
+        setMeasuredDimension(parentWidth, parentHeight)
     }
 }

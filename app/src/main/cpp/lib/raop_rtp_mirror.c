@@ -145,7 +145,7 @@ raop_rtp_mirror_thread_time(void *arg)
     struct sockaddr_storage saddr;
     socklen_t saddrlen;
     unsigned char packet[128];
-    unsigned int packetlen;
+    int packetlen;
     int first = 0;
     unsigned char time[48]={35,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
     uint64_t base = now_us();
@@ -170,7 +170,7 @@ raop_rtp_mirror_thread_time(void *arg)
         packetlen = recvfrom(raop_rtp_mirror->mirror_time_sock, (char *)packet, sizeof(packet), 0,
                              (struct sockaddr *)&saddr, &saddrlen);
         if (packetlen <= 0) {
-            logger_log(raop_rtp_mirror->logger, LOGGER_WARNING, "Mirror timing receive failed: %u", packetlen);
+            logger_log(raop_rtp_mirror->logger, LOGGER_WARNING, "Mirror timing receive failed: %d", packetlen);
             continue;
         }
         // 16-24 系统时钟最后一次被设定或更新的时间。
@@ -204,6 +204,17 @@ raop_rtp_mirror_thread_time(void *arg)
 }
 
 static int
+raop_rtp_mirror_is_running(raop_rtp_mirror_t *raop_rtp_mirror)
+{
+    int running;
+    MUTEX_LOCK(raop_rtp_mirror->run_mutex);
+    running = raop_rtp_mirror->running;
+    MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
+    return running;
+}
+
+/* The socket has a receive timeout, so a stop request interrupts a half-received packet. */
+static int
 raop_rtp_mirror_recv_all(raop_rtp_mirror_t *raop_rtp_mirror, int fd, unsigned char *buffer, unsigned int length)
 {
     unsigned int readstart = 0;
@@ -215,6 +226,10 @@ raop_rtp_mirror_recv_all(raop_rtp_mirror_t *raop_rtp_mirror, int fd, unsigned ch
             return -1;
         }
         if (ret < 0) {
+            if ((errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) &&
+                raop_rtp_mirror_is_running(raop_rtp_mirror)) {
+                continue;
+            }
             logger_log(raop_rtp_mirror->logger, LOGGER_WARNING, "Mirror TCP recv failed: %d %s", errno, strerror(errno));
             return -1;
         }
@@ -291,6 +306,8 @@ raop_rtp_mirror_thread(void *arg)
                 logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "Error in accept %d %s", errno, strerror(errno));
                 break;
             }
+            netutils_set_recv_timeout(stream_fd, 200);
+            netutils_enable_keepalive(stream_fd);
             logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "Mirror TCP client connected");
         }
         if (stream_fd != -1 && FD_ISSET(stream_fd, &rfds)) {
@@ -317,9 +334,15 @@ raop_rtp_mirror_thread(void *arg)
                     break;
                 }
                 int payloadsize = byteutils_get_int(packet, 0);
-                if (payloadsize <= 0 || payloadsize > 50 * 1024 * 1024) {
+                if (payloadsize < 0 || payloadsize > 50 * 1024 * 1024) {
                     logger_log(raop_rtp_mirror->logger, LOGGER_WARNING, "Mirror invalid payload size=%d", payloadsize);
                     break;
+                }
+                if (payloadsize == 0) {
+                    /* Header-only heartbeat */
+                    memset(packet, 0, 128);
+                    readstart = 0;
+                    continue;
                 }
                 // FIXME: 这里计算方式需要再确认
                 short payloadtype = (short) (byteutils_get_short(packet, 4) & 0xff);
@@ -522,6 +545,11 @@ raop_rtp_mirror_thread(void *arg)
         closesocket(stream_fd);
     }
     logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "Exiting TCP raop_rtp_mirror_thread thread");
+    /* The only place that reports the end of video: whatever ended the stream (TEARDOWN,
+     * closed socket, lost sender), it is reported once and before stop() returns. */
+    if (raop_rtp_mirror->callbacks.video_stop) {
+        raop_rtp_mirror->callbacks.video_stop(raop_rtp_mirror->callbacks.cls, "mirror-stream-ended");
+    }
 #ifdef DUMP_H264
     fclose(file);
     fclose(file_source);
@@ -623,6 +651,9 @@ raop_rtp_init_mirror_sockets(raop_rtp_mirror_t *raop_rtp_mirror, int use_ipv6)
     if (listen(dsock, 1) < 0)
         goto sockets_cleanup;
 
+
+    /* The sender may already be gone; never let stop() wait on a reply that won't come */
+    netutils_set_recv_timeout(tsock, 500);
 
     /* Set socket descriptors */
     raop_rtp_mirror->mirror_data_sock = dsock;

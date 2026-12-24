@@ -19,6 +19,8 @@ int netutils_init();
 void netutils_cleanup();
 
 int netutils_init_socket(unsigned short *port, int use_ipv6, int use_udp);
+int netutils_set_recv_timeout(int fd, int timeout_ms);
+void netutils_enable_keepalive(int fd);
 unsigned char *netutils_get_address(void *sockaddr, int *length);
 int netutils_parse_address(int family, const char *src, void *dst, int dstlen);
 

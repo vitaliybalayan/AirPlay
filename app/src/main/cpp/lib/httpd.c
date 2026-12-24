@@ -145,9 +145,12 @@ httpd_accept_connection(httpd_t *httpd, int server_fd, int is_ipv6)
 	remote_saddrlen = sizeof(remote_saddr);
 	fd = accept(server_fd, (struct sockaddr *)&remote_saddr, &remote_saddrlen);
 	if (fd == -1) {
-		/* FIXME: Error happened */
-		return -1;
+		/* One failed handshake must not take the whole receiver down */
+		logger_log(httpd->logger, LOGGER_WARNING, "Error in accept %d", SOCKET_GET_ERROR());
+		sleepms(50);
+		return 0;
 	}
+	netutils_enable_keepalive(fd);
 
 	local_saddrlen = sizeof(local_saddr);
 	ret = getsockname(fd, (struct sockaddr *)&local_saddr, &local_saddrlen);
@@ -241,6 +244,9 @@ httpd_thread(void *arg)
 			/* Timeout happened */
 			continue;
 		} else if (ret == -1) {
+			if (SOCKET_GET_ERROR() == EINTR) {
+				continue;
+			}
 			/* FIXME: Error happened */
 			logger_log(httpd->logger, LOGGER_INFO, "Error in select");
 			break;
@@ -281,7 +287,8 @@ httpd_thread(void *arg)
 			}
 
 			ret = recv(connection->socket_fd, buffer, sizeof(buffer), 0);
-			if (ret == 0) {
+			if (ret <= 0) {
+				/* Closed, reset, or keepalive gave up on a vanished sender */
 				httpd_remove_connection(httpd, connection);
 				continue;
 			}

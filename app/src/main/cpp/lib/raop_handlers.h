@@ -500,6 +500,14 @@ raop_handler_setup(raop_conn_t *conn,
 
 
         if (conn->raop_rtp_mirror) {
+            /* One screen, one stream: end the previous one (possibly from a connection the
+             * sender already abandoned) so it can neither block nor stop the new stream. */
+            raop_conn_t *previous = conn->raop->mirror_conn;
+            if (previous && previous != conn && previous->raop_rtp_mirror) {
+                raop_rtp_mirror_stop(previous->raop_rtp_mirror);
+            }
+            raop_rtp_mirror_stop(conn->raop_rtp_mirror);
+            conn->raop->mirror_conn = conn;
 			raop_rtp_init_mirror_aes(conn->raop_rtp_mirror, streamConnectionID);
 			raop_rtp_start_mirror(conn->raop_rtp_mirror, use_udp, remote_tport, &tport, &dport);
             logger_log(conn->raop->logger, LOGGER_INFO, "[RTSP#%d] Mirror started dataPort=%u timingPort=%u", conn->id, dport, tport);
@@ -544,6 +552,7 @@ raop_handler_setup(raop_conn_t *conn,
             raop_get_plist_number(stream_note, "ct", &ct);
             raop_get_plist_number(stream_note, "spf", &spf);
             raop_rtp_set_audio_format(conn->raop_rtp, (int) ct, (int) spf);
+            conn->audio_active = 1;
             if (conn->raop->callbacks.audio_session) {
                 conn->raop->callbacks.audio_session(conn->raop->callbacks.cls, 1, (int) ct);
             }

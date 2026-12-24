@@ -223,6 +223,9 @@ raop_rtp_init_sockets(raop_rtp_t *raop_rtp, int use_ipv6, int use_udp)
         goto sockets_cleanup;
     }
 
+    /* The sender may already be gone; never let stop() wait on a reply that won't come */
+    netutils_set_recv_timeout(tsock, 500);
+
     /* Set socket descriptors */
     raop_rtp->csock = csock;
     raop_rtp->tsock = tsock;
@@ -368,7 +371,7 @@ raop_rtp_thread_time(void *arg)
     struct sockaddr_storage saddr;
     socklen_t saddrlen;
     unsigned char packet[128];
-    unsigned int packetlen;
+    int packetlen;
     unsigned char time[32]={0x80,0xd2,0x00,0x07,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
             ,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
     };
@@ -394,7 +397,7 @@ raop_rtp_thread_time(void *arg)
         packetlen = recvfrom(raop_rtp->tsock, (char *)packet, sizeof(packet), 0,
                              (struct sockaddr *)&saddr, &saddrlen);
         if (packetlen <= 0) {
-            logger_log(raop_rtp->logger, LOGGER_WARNING, "Audio timing receive failed: %u", packetlen);
+            logger_log(raop_rtp->logger, LOGGER_WARNING, "Audio timing receive failed: %d", packetlen);
             continue;
         }
         int type_t = packet[1] & ~0x80;
